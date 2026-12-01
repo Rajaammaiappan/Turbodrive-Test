@@ -147,28 +147,56 @@ def _sample_bg_color(page, rect):
     """
     Sample surrounding page pixels just outside the target rect so the
     replacement text's background blends with off-white, yellowish, or
-    scanned page tones instead of leaving a visible white box.
+    scanned page tones instead of leaving a visible box.
+
+    A handful of corner pixels is too easy to unluckily land on a stray
+    character, ruled line, or shaded-box edge near the target text -- one
+    dark sample dragged the whole cover rectangle's fill toward gray,
+    which shows up as an obvious mismatched "banner" around the edited
+    value. Instead, sample a grid of points in the ring around the text
+    (never inside its own bounding box), drop the darkest fraction as
+    likely ink/border pixels, and take the per-channel median of what's
+    left so a single outlier can't skew the fill.
     """
     try:
-        sample_clip = pymupdf.Rect(
-            max(0, rect.x0 - 4),
-            max(0, rect.y0 - 4),
-            min(page.rect.width, rect.x1 + 4),
-            min(page.rect.height, rect.y1 + 4)
+        margin = 5
+        clip = pymupdf.Rect(
+            max(0, rect.x0 - margin),
+            max(0, rect.y0 - margin),
+            min(page.rect.width, rect.x1 + margin),
+            min(page.rect.height, rect.y1 + margin)
         )
-        pix = page.get_pixmap(clip=sample_clip, dpi=72)
-        if pix.width > 0 and pix.height > 0:
-            samples = []
-            corners = [(0, 0), (pix.width - 1, 0), (0, pix.height - 1), (pix.width - 1, pix.height - 1)]
-            for cx, cy in corners:
-                col = pix.pixel(cx, cy)
+        pix = page.get_pixmap(clip=clip, dpi=150)
+        w, h = pix.width, pix.height
+        if w <= 0 or h <= 0:
+            return (1.0, 1.0, 1.0)
+
+        sx, sy = w / clip.width, h / clip.height
+        inner_x0 = (rect.x0 - clip.x0) * sx
+        inner_y0 = (rect.y0 - clip.y0) * sy
+        inner_x1 = (rect.x1 - clip.x0) * sx
+        inner_y1 = (rect.y1 - clip.y0) * sy
+
+        step = max(1, min(w, h) // 20)
+        samples = []
+        for x in range(0, w, step):
+            for y in range(0, h, step):
+                if inner_x0 <= x <= inner_x1 and inner_y0 <= y <= inner_y1:
+                    continue                      # skip the text's own area
+                col = pix.pixel(x, y)
                 if len(col) >= 3:
-                    samples.append((col[0] / 255.0, col[1] / 255.0, col[2] / 255.0))
-            if samples:
-                avg_r = sum(s[0] for s in samples) / len(samples)
-                avg_g = sum(s[1] for s in samples) / len(samples)
-                avg_b = sum(s[2] for s in samples) / len(samples)
-                return (avg_r, avg_g, avg_b)
+                    samples.append(col[:3])
+
+        if not samples:
+            return (1.0, 1.0, 1.0)
+
+        samples.sort(key=sum)                     # dark (low sum) -> light
+        keep = samples[max(1, len(samples) * 3 // 10):]   # drop darkest ~30%
+        n = len(keep)
+        r = sorted(c[0] for c in keep)[n // 2]
+        g = sorted(c[1] for c in keep)[n // 2]
+        b = sorted(c[2] for c in keep)[n // 2]
+        return (r / 255.0, g / 255.0, b / 255.0)
     except Exception:
         pass
     return (1.0, 1.0, 1.0)
